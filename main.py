@@ -31,12 +31,15 @@ Method (standard library only, fully deterministic):
   * a short spike that the 30-bin medians smear away is caught by a
     raw-reading scan (at least 3 consecutive elevated readings over
     at least 2 days, noise-guarded, sustained second half, recovery
-    toward the earlier baseline) when the binned shapes say no change;
+    toward the earlier baseline, with the run extended back over a
+    gradual leading edge) when the binned shapes say no change;
   * refine the onset on the raw active readings (two-constant split
     on 3-median-smoothed values for steps; the median of the log-space,
-    value-space and binned hockey-stick kinks for rises, pushed later
-    when the kink lands inside a flat pre-onset plateau; the bump's
-    half-height leading edge for spikes);
+    value-space and binned hockey-stick kinks for rises, refined to
+    the sharpest sustained jump that starts near the baseline and
+    disagrees with the fitted hockey line, or pushed later only when
+    the kink sits on an elevated level (a flat pre-onset plateau);
+    the bump's 35%-height leading edge for spikes);
   * a detected change is only confirmed when at least 6 readings
     spanning 8 days precede it and at least 7 readings spanning
     12 days follow it, else it is insufficient_data (a decaying
@@ -372,7 +375,7 @@ def raw_spike_scan(ta, ya):
             a += 1
             continue
         pmed = median(pre)
-        if ya[a] <= pmed + 0.35 or ya[a + 1] <= pmed + 0.35:
+        if ya[a] <= pmed + 0.25 or ya[a + 1] <= pmed + 0.35:
             a += 1
             continue
         # extend while elevated; one dip allowed
@@ -389,6 +392,8 @@ def raw_spike_scan(ta, ya):
                     break
             b += 1
         b = last_above + 1
+        while a > 0 and ya[a - 1] > pmed + 0.25:
+            a -= 1
         if b - a >= 3 and ta[b - 1] - ta[a] >= 2.0:
             run = ya[a:b]
             bump = median(run)
@@ -442,6 +447,57 @@ def _rise_onset(ta, ya, va, span, binned_kink):
     return median(kinks)
 
 
+def _jump_refine_rise(ta, ya, o0, baseline, a2, s2, kink_t):
+    """Refine a rise onset to the sharpest sustained jump near it.
+
+    A two-stage rise (or a fast first stage) can pull the hockey kink
+    far from the true onset, and a recurring level block just before
+    the onset can pull it the other way.  The true departure is the
+    sharpest sustained level jump that starts from near the baseline:
+    compare medians of up to 4 readings either side of each split in
+    [o0-12, o0+25]; take the largest jump >= 0.25 whose pre-jump level
+    sits within 0.15 of the baseline and whose post level stays up.
+    A jump only counts when it also disagrees with the fitted hockey
+    line: either the pre-jump level lags the line by 0.15 (the kink
+    was placed too early and the line has outrun the data) or the
+    post-jump level leads the line by 0.30 (the kink was placed too
+    late and the rise is already steep).  A recurring level block
+    sitting on the fitted line fails both, so it cannot hijack the
+    onset.  Returns the bracketing midpoint, or None.
+    """
+    if a2 is None or s2 is None or kink_t is None:
+        return None
+    n = len(ta)
+    best = (0.25, None)
+    for i in range(1, n):
+        s = ta[i]
+        if s < o0 - 12.0 or s > o0 + 25.0:
+            continue
+        before = [ya[j] for j in range(max(0, i - 4), i)
+                  if s - ta[j] <= 5.0]
+        after = [ya[j] for j in range(i, min(n, i + 4))
+                 if ta[j] - s <= 5.0]
+        if len(before) < 3 or len(after) < 3:
+            continue
+        bmed = median(before)
+        amed = median(after)
+        if bmed > baseline + 0.15:
+            continue
+        jump = amed - bmed
+        if jump < 0.25:
+            continue
+        pred = a2 if s <= kink_t else a2 + s2 * (s - kink_t)
+        if not (bmed <= pred - 0.15 or amed >= pred + 0.30):
+            continue
+        later = [ya[j] for j in range(n)
+                 if s + 5.0 <= ta[j] <= s + 15.0]
+        if later and median(later) < amed - 0.1:
+            continue
+        if jump > best[0]:
+            best = (jump, 0.5 * (ta[i - 1] + ta[i]))
+    return best[1]
+
+
 def _correct_rise_onset(ta, ya, o0, slope, baseline):
     """Push a rise onset later when the fitted kink lands inside a
     flat pre-onset plateau (a recurring operating level): the kink
@@ -455,6 +511,12 @@ def _correct_rise_onset(ta, ya, o0, slope, baseline):
     if slope is None or slope <= 0:
         return o0
     n = len(ta)
+    # only a kink that already sits on an elevated level can be a
+    # plateau read as the rise's start; a genuine slow or accelerating
+    # rise starts at the baseline and must not be pushed later
+    win = [ya[j] for j in range(n) if o0 <= ta[j] <= o0 + 8.0]
+    if not win or median(win) <= baseline + 0.15:
+        return o0
     i0 = None
     for i in range(n):
         if ta[i] >= o0:
@@ -529,7 +591,16 @@ def solve(t, v):
                         earlier_high = True
                         break
                 tail_last = median(ya[first_tail + max(0, k - 2):])
-                if not earlier_high and tail_last > tail_level - 0.3:
+                earlier_change = False
+                if pre_idx >= 29:
+                    early_base = median(ya[:15])
+                    near = median(ya[max(0, pre_idx - 14):pre_idx + 1])
+                    far = median(ya[pre_idx - 29:pre_idx - 14])
+                    if (near - early_base >= 0.3
+                            and far - early_base >= 0.3):
+                        earlier_change = True
+                if (not earlier_high and not earlier_change
+                        and tail_last > tail_level - 0.3):
                     return ("insufficient_data", None)
 
     # ---- binned shape fits (on despiked bin values, so a single
@@ -559,11 +630,11 @@ def solve(t, v):
             best1 = (s1 + s2, kk, m1, m2)
     sse1, k1, mpre1, mpost1 = best1
     step_tight = False
-    if k1 is not None and mpost1 - mpre1 >= 0.12 and sse1 < 0.8 * sse0:
+    if k1 is not None and mpost1 - mpre1 >= 0.12 and sse1 < 0.85 * sse0:
         d = mpost1 - mpre1
         sig_pre = robust_sigma(ys[:k1], mpre1)
         sig_post = robust_sigma(ys[k1:], mpost1)
-        step_tight = sig_pre <= 0.6 * d and sig_post <= 0.6 * d
+        step_tight = sig_pre <= 0.8 * d and sig_post <= 0.8 * d
 
     # rise (hockey)
     sse2, k2, a2, s2 = fit_hockey_bins(ts, ys, ws)
@@ -684,7 +755,12 @@ def solve(t, v):
         onset = _rise_onset(ta, ya, va, span, ts[k2])
         pre = [ya[j] for j in range(na) if ta[j] < onset]
         baseline = median(pre) if pre else median(ya)
-        onset = _correct_rise_onset(ta, ya, onset, s2, baseline)
+        jump = _jump_refine_rise(ta, ya, onset, baseline, a2, s2,
+                                 ts[k2] if k2 is not None else None)
+        if jump is not None:
+            onset = jump
+        else:
+            onset = _correct_rise_onset(ta, ya, onset, s2, baseline)
         return confirm("sustained_rise", onset, ta, ya)
     if det[0] == "spike":
         # onset from the bump's leading edge: walk back from the peak
@@ -700,7 +776,7 @@ def solve(t, v):
             a_r, b_r = rb
             top = sorted((ya[j] for j in range(a_r, b_r)), reverse=True)
             peak_level = median(top[:3])
-            thr = mp3 + 0.5 * (peak_level - mp3)
+            thr = mp3 + 0.35 * (peak_level - mp3)
             j = None
             for jj in range(a_r, b_r - 1):
                 if ya[jj] > thr and ya[jj + 1] > thr:
